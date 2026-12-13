@@ -10,7 +10,7 @@ code=$(git rev-parse HEAD)
 if [[ -f release.json ]]; then
   old=$(jq -r .version release.json)
   [[ $(printf '%s\n' "$old" "$version" | sort -V | tail -1) == "$version" ]]
-  if [[ $(jq -r .upstream release.json) == "$commit" ]] && git diff --quiet "$(jq -r .code release.json)" HEAD -- Dockerfile extension ci deploy; then
+  if [[ $(jq -r .upstream release.json) == "$commit" ]] && git diff --quiet "$(jq -r .code release.json)" HEAD -- Dockerfile extension ci; then
     echo "Already validated $version"
     exit 0
   fi

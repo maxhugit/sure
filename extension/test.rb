@@ -17,6 +17,12 @@ class CalendarTest < Minitest::Test
     assert_empty index.links(Date.new(2024, 2))
   end
 
+  def test_short_opening_month
+    index = calendar(row(1, "2024-04-22", "2024-07-01").merge("opening_month" => "2024-04"))
+    assert_equal 1, index.links(Date.new(2024, 4)).size
+    assert_empty index.links(Date.new(2024, 7))
+  end
+
   def test_priority
     index = calendar(row(7, "2024-01-01", "2024-12-13", "export"), row(2), row(2))
     assert_equal [ "statement" ], index.links(Date.new(2024, 1)).map(&:kind)

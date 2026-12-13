@@ -37,7 +37,7 @@ class PaperlessCalendar
       while month <= last
         finish = month.next_month - 1
         days = [ last, finish ].min - [ first, month ].max + 1
-        if days * 2 > finish.day || item["kind"] == "export"
+        if days * 2 > finish.day || item["kind"] == "export" || item["opening_month"] == month.strftime("%Y-%m")
           (@months[month] ||= []) << link
         end
         month = month.next_month
