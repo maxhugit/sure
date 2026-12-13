@@ -1,0 +1,20 @@
+<%# locals: (month:, links:) %>
+<% status = month.missing? && links.any? ? (links.one? ? "covered" : "ambiguous") : month.status %>
+<% label = account_statement_coverage_label(month) %>
+<div class="rounded-lg ring px-3 py-2 <%= account_statement_coverage_classes(status) %>">
+  <% unless links.one? %>
+    <p class="text-xs font-medium"><%= label %></p>
+  <% end %>
+  <% links.each do |item| %>
+    <%= link_to item.url, target: "_blank", rel: "noopener noreferrer", data: { turbo: false },
+                class: "block text-xs hover:underline", title: item.period,
+                aria: { label: "#{label} · Paperless · #{item.period}" } do %>
+      <% if links.one? %><span class="block font-medium"><%= label %></span><% end %>
+      <span><%= t("paperless_calendar.#{item.kind}") %> ↗</span>
+      <% if links.many? %><span class="block"><%= item.period %></span><% end %>
+    <% end %>
+  <% end %>
+  <% unless month.missing? && links.one? %>
+    <p class="text-xs capitalize"><%= t("account_statements.coverage.status.#{status}") %></p>
+  <% end %>
+</div>

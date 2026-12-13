@@ -1,0 +1,10 @@
+fr:
+  paperless_calendar:
+    description: "Ouvrez un relevé ou un export dans Paperless. Les liens externes ne valident pas le rapprochement bancaire."
+    statement: "Paperless"
+    export: "Export Paperless"
+en:
+  paperless_calendar:
+    description: "Open a statement or export in Paperless. External links do not reconcile balances."
+    statement: "Paperless"
+    export: "Paperless export"
