@@ -1,0 +1,6 @@
+{
+  "code": "2e10f259f3d8ee3a04278e8ba9c5d3e5008dbefc",
+  "version": "2026.12.9",
+  "upstream": "11516da1e529cd6d335cc74040d152585cdf84a2",
+  "base": "ghcr.io/we-promise/sure@sha256:e0b7770bfcbeb6ea02a9508bd53b12ee20822c1c43111c7e73a204210ab99d67"
+}
