@@ -160,6 +160,9 @@ def main():
         from quarterly.build import build
         build(candidate, 'localhost/sure-paperless:quarterly')
         candidate='localhost/sure-paperless:quarterly'
+        from flows.build import build as build_flows
+        build_flows(candidate, 'localhost/sure-paperless:flows')
+        candidate='localhost/sure-paperless:flows'
         run('python3',str(root/'candidate.py'),candidate)
         if '--check' not in sys.argv:
             deploy(candidate,release)
