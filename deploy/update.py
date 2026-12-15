@@ -157,6 +157,9 @@ def main():
         candidate='localhost/sure-paperless:candidate'
         run('docker','build','--network=none','--no-cache','--build-arg','BASE='+image,'-t',candidate,tmp)
         assert inspect(candidate)['Config']['Labels']['org.opencontainers.image.revision']==release['upstream']
+        from quarterly.build import build
+        build(candidate, 'localhost/sure-paperless:quarterly')
+        candidate='localhost/sure-paperless:quarterly'
         run('python3',str(root/'candidate.py'),candidate)
         if '--check' not in sys.argv:
             deploy(candidate,release)
