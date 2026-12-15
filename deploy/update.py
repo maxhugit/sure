@@ -163,6 +163,12 @@ def main():
         from flows.build import build as build_flows
         build_flows(candidate, 'localhost/sure-paperless:flows')
         candidate='localhost/sure-paperless:flows'
+        from finance.build import build as build_finance
+        build_finance(candidate, 'localhost/sure-paperless:finance')
+        candidate='localhost/sure-paperless:finance'
+        from peaks.build import build as build_peaks
+        build_peaks(candidate, 'localhost/sure-paperless:peaks')
+        candidate='localhost/sure-paperless:peaks'
         run('python3',str(root/'candidate.py'),candidate)
         if '--check' not in sys.argv:
             deploy(candidate,release)
