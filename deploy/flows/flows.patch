@@ -1,0 +1,142 @@
+diff --git a/app/controllers/pages_controller.rb b/app/controllers/pages_controller.rb
+index 982bb35..7fcc9b9 100644
+--- a/app/controllers/pages_controller.rb
++++ b/app/controllers/pages_controller.rb
+@@ -315,13 +315,14 @@ class PagesController < ApplicationController
+     end
+ 
+     def cashflow_sankey_data
+-      build_cashflow_sankey_data(
++      graph = build_cashflow_sankey_data(
+         dashboard_net_totals,
+         dashboard_income_statement.income_totals(period: @period),
+         dashboard_income_statement.expense_totals(period: @period),
+         Current.family.currency,
+         invested_total: dashboard_income_statement.invested_total(period: @period)
+       )
++      dashboard_income_statement.group_investment_flows(graph, @period)
+     end
+ 
+     # Preview-gated, and omitted from the section list entirely rather than
+diff --git a/app/models/income_statement.rb b/app/models/income_statement.rb
+index e54758d..aa3baae 100644
+--- a/app/models/income_statement.rb
++++ b/app/models/income_statement.rb
+@@ -7,6 +7,87 @@ class IncomeStatement
+ 
+   attr_reader :family, :user
+ 
++  # Preserve source categories, statement totals and transaction filters.
++  # Group only outgoing links. Rental income keeps its own incoming branch.
++  def group_investment_flows(graph, period)
++    root = family.categories.find_by(name: "Investissements", parent_id: nil)
++    return graph unless root
++    nodes = graph.fetch(:nodes)
++    links = graph.fetch(:links)
++    legacy = graph.key?(:currency_symbol)
++    value = ->(v) { legacy ? v.to_f.round(2) : v.to_d.to_s("F") }
++    percent = ->(v, total) { value.call(total.zero? ? 0 : (v.to_d * 100 / total).round(1)) }
++    color = root.color
++    source = ->(i) { nodes[i][:id] == "cash_flow_node" || nodes[i][:kind] == "account" }
++    targets = links.select { |line| source.call(line[:source]) }.map { |line| line[:target] }.uniq
++    targets.each do |i|
++      node = nodes[i]
++      if node[:id].start_with?("expense_") && Category.all_investment_contributions_names.include?(node[:name]) && !family.investment_contributions_as_spending?
++        node[:name] = "À vérifier · ancien classement"
++      end
++    end
++    roots = targets.select do |i|
++      n = nodes[i]
++      n[:id] == "invested_node" || (n[:id].start_with?("expense_") && [root.name, "Immobilier locatif LMNP"].include?(n[:name]))
++    end
++    return graph if roots.empty?
++
++    # Reuse the native category hub when the period already contains a child.
++    hub = roots.find { |i| nodes[i][:name] == root.name }
++    unless hub
++      hub = nodes.size
++      nodes << { id: "expense_#{root.id}", name: root.name, color: color, kind: "expense" }
++    end
++    # The combined node spans multiple filters. Keep filtering on the leaves.
++    nodes[hub].merge!(category_id: nil, filter_value: nil)
++    inbound = links.select { |line| source.call(line[:source]) && roots.include?(line[:target]) }
++    total = inbound.sum { |line| line[:value].to_d }
++    return graph if total.zero?
++    capacity = links.select { |line| source.call(line[:source]) && (nodes[line[:target]][:id].start_with?("expense_") || nodes[line[:target]][:id] == "invested_node") }.sum { |line| line[:value].to_d }
++    # Use the same denominator for all first-level outflows.
++    links.each do |line|
++      next unless source.call(line[:source])
++      target = nodes.fetch(line[:target])
++      next unless target[:id].start_with?("expense_")
++      target[:percentage] = percent.call(target[:value], capacity)
++      line[:percentage] = percent.call(line[:value], capacity)
++    end
++    nodes[hub].merge!(value: value.call(total), percentage: percent.call(total, capacity))
++    links.reject! { |line| inbound.include?(line) }
++    inbound.group_by { |line| line[:source] }.each do |idx, lines|
++      amount = lines.sum { |line| line[:value].to_d }
++      links << lines.first.merge(target: hub, value: value.call(amount), percentage: percent.call(amount, capacity), color: color)
++    end
++    hidden = []
++    (roots - [hub]).each do |i|
++      leaf = nodes[i]
++      if leaf[:id] == "invested_node"
++        ids = totals_for_period(period).select { |row| row.classification == "investment" && !row.total.zero? }.map(&:category_id).uniq
++        cat = family.categories.find_by(id: ids.first, parent_id: root.id) if ids.one?
++        leaf.merge!(id: "expense_contribution", kind: "expense", name: cat&.name || "Autres versements",
++                    category_id: cat&.id, filter_value: cat&.filter_value, color: color)
++      else
++        # The rental activity is one clickable leaf, with its underlying
++        # categories still intact on the transactions page.
++        hidden.concat(links.select { |line| line[:source] == i }.map { |line| line[:target] })
++      end
++      links << { source: hub, target: i, value: leaf[:value], color: leaf[:color] }
++    end
++    links.select { |line| line[:source] == hub }.each do |line|
++      line[:percentage] = nodes[line[:target]][:percentage] = percent.call(line[:value], total)
++    end
++    if hidden.any?
++      indices = (nodes.each_index.to_a - hidden).each_with_index.to_h
++      graph[:nodes] = nodes.values_at(*indices.keys)
++      graph[:links] = links.filter_map do |line|
++        next if hidden.include?(line[:target]) || hidden.include?(line[:source])
++        line.merge(source: indices.fetch(line[:source]), target: indices.fetch(line[:target]))
++      end
++    end
++    graph
++  end
++
++
+   # `accounts:` overrides the account scope entirely (e.g. a personal
+   # budget's "owned accounts only" view) instead of inferring it from
+   # `user.finance_accounts`. `user` is still kept for cache-key/estimate
+diff --git a/app/models/income_statement/account_sankey.rb b/app/models/income_statement/account_sankey.rb
+index 266c768..101875a 100644
+--- a/app/models/income_statement/account_sankey.rb
++++ b/app/models/income_statement/account_sankey.rb
+@@ -32,8 +32,9 @@ class IncomeStatement::AccountSankey
+       add_transfers(funding, capacity)
+       add_subcategories(subcategory_flows)
+     end
+-    { basis: "net_by_account", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
++    graph = { basis: "net_by_account", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
+       net_savings: decimal(income - spending), nodes: @nodes.map { |node| serialize(node) }, links: @links }
++    @statement.group_investment_flows(graph, @period)
+   end
+ 
+   private
+diff --git a/app/models/income_statement/sankey.rb b/app/models/income_statement/sankey.rb
+index 1f63f89..aa3b23c 100644
+--- a/app/models/income_statement/sankey.rb
++++ b/app/models/income_statement/sankey.rb
+@@ -35,8 +35,9 @@ class IncomeStatement::Sankey
+         add_link(source, target, net.abs, percentage(net.abs, capacity))
+       end
+     end
+-    { basis: "net_by_category", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
++    graph = { basis: "net_by_category", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
+       net_savings: decimal(income - spending), nodes: @nodes, links: @links }
++    @statement.group_investment_flows(graph, @period)
+   end
+ 
+   private
