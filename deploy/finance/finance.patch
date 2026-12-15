@@ -1,0 +1,182 @@
+diff --git a/app/controllers/pages_controller.rb b/app/controllers/pages_controller.rb
+index 7fcc9b9..a8c8442 100644
+--- a/app/controllers/pages_controller.rb
++++ b/app/controllers/pages_controller.rb
+@@ -322,6 +322,9 @@ class PagesController < ApplicationController
+         Current.family.currency,
+         invested_total: dashboard_income_statement.invested_total(period: @period)
+       )
++      if Current.family.categories.exists?(name: "Investissements", parent_id: nil) && !Current.family.investment_contributions_as_spending?
++        graph[:summary] = dashboard_income_statement.totals_for(@period)
++      end
+       dashboard_income_statement.group_investment_flows(graph, @period)
+     end
+ 
+diff --git a/app/models/income_statement.rb b/app/models/income_statement.rb
+index aa3baae..32c29c1 100644
+--- a/app/models/income_statement.rb
++++ b/app/models/income_statement.rb
+@@ -26,68 +26,27 @@ class IncomeStatement
+         node[:name] = "À vérifier · ancien classement"
+       end
+     end
+-    roots = targets.select do |i|
+-      n = nodes[i]
+-      n[:id] == "invested_node" || (n[:id].start_with?("expense_") && [root.name, "Immobilier locatif LMNP"].include?(n[:name]))
+-    end
+-    return graph if roots.empty?
+-
+-    # Reuse the native category hub when the period already contains a child.
+-    hub = roots.find { |i| nodes[i][:name] == root.name }
+-    unless hub
+-      hub = nodes.size
+-      nodes << { id: "expense_#{root.id}", name: root.name, color: color, kind: "expense" }
+-    end
+-    # The combined node spans multiple filters. Keep filtering on the leaves.
+-    nodes[hub].merge!(category_id: nil, filter_value: nil)
+-    inbound = links.select { |line| source.call(line[:source]) && roots.include?(line[:target]) }
+-    total = inbound.sum { |line| line[:value].to_d }
+-    return graph if total.zero?
+-    capacity = links.select { |line| source.call(line[:source]) && (nodes[line[:target]][:id].start_with?("expense_") || nodes[line[:target]][:id] == "invested_node") }.sum { |line| line[:value].to_d }
+-    # Use the same denominator for all first-level outflows.
+-    links.each do |line|
+-      next unless source.call(line[:source])
+-      target = nodes.fetch(line[:target])
+-      next unless target[:id].start_with?("expense_")
+-      target[:percentage] = percent.call(target[:value], capacity)
+-      line[:percentage] = percent.call(line[:value], capacity)
+-    end
+-    nodes[hub].merge!(value: value.call(total), percentage: percent.call(total, capacity))
+-    links.reject! { |line| inbound.include?(line) }
+-    inbound.group_by { |line| line[:source] }.each do |idx, lines|
+-      amount = lines.sum { |line| line[:value].to_d }
+-      links << lines.first.merge(target: hub, value: value.call(amount), percentage: percent.call(amount, capacity), color: color)
+-    end
+-    hidden = []
+-    (roots - [hub]).each do |i|
+-      leaf = nodes[i]
+-      if leaf[:id] == "invested_node"
+-        ids = totals_for_period(period).select { |row| row.classification == "investment" && !row.total.zero? }.map(&:category_id).uniq
+-        cat = family.categories.find_by(id: ids.first, parent_id: root.id) if ids.one?
+-        leaf.merge!(id: "expense_contribution", kind: "expense", name: cat&.name || "Autres versements",
+-                    category_id: cat&.id, filter_value: cat&.filter_value, color: color)
+-      else
+-        # The rental activity is one clickable leaf, with its underlying
+-        # categories still intact on the transactions page.
+-        hidden.concat(links.select { |line| line[:source] == i }.map { |line| line[:target] })
+-      end
+-      links << { source: hub, target: i, value: leaf[:value], color: leaf[:color] }
+-    end
+-    links.select { |line| line[:source] == hub }.each do |line|
+-      line[:percentage] = nodes[line[:target]][:percentage] = percent.call(line[:value], total)
+-    end
+-    if hidden.any?
+-      indices = (nodes.each_index.to_a - hidden).each_with_index.to_h
+-      graph[:nodes] = nodes.values_at(*indices.keys)
+-      graph[:links] = links.filter_map do |line|
+-        next if hidden.include?(line[:target]) || hidden.include?(line[:source])
+-        line.merge(source: indices.fetch(line[:source]), target: indices.fetch(line[:target]))
+-      end
++    hub = targets.find { |i| nodes[i][:id] == "invested_node" }
++    return graph unless hub
++
++    amounts = totals_for_period(period).select { |row| row.classification == "investment" }
++      .group_by(&:category_id).transform_values { |rows| rows.sum(&:total) }.reject { |_, v| v.zero? }
++    categories = family.categories.where(id: amounts.keys).index_by(&:id)
++    total = amounts.values.sum
++    nodes[hub].merge!(id: "expense_#{root.id}", kind: "expense", name: root.name,
++                      category_id: nil, filter_value: nil, color: color)
++    links.each { |line| line[:color] = color if line[:target] == hub }
++    amounts.sort_by { |id, v| [ -v, id.to_s ] }.each do |id, amount|
++      cat = categories[id]
++      label = cat == root ? "Versements directs" : cat&.name || "Autres versements"
++      share = percent.call(amount, total)
++      links << { source: hub, target: nodes.size, value: value.call(amount), percentage: share, color: color }
++      nodes << { id: "expense_invested_#{id}", kind: "expense", name: label, category_id: id,
++                 filter_value: cat&.filter_value, value: value.call(amount), percentage: share, color: color }
+     end
+     graph
+   end
+ 
+-
+   # `accounts:` overrides the account scope entirely (e.g. a personal
+   # budget's "owned accounts only" view) instead of inferring it from
+   # `user.finance_accounts`. `user` is still kept for cache-key/estimate
+@@ -101,7 +60,7 @@ class IncomeStatement
+   def totals(transactions_scope: nil, date_range:)
+     # Default to excluding pending transactions from budget/analytics calculations
+     # Pending transactions shouldn't affect budget totals until they post
+-    transactions_scope ||= family.transactions.visible.excluding_pending.merge(Entry.excluding_scheduled)
++    transactions_scope ||= family.transactions.visible.excluding_pending.merge(Entry.excluding_scheduled).where(entries: { date: date_range })
+ 
+     result = totals_query(transactions_scope: transactions_scope, date_range: date_range)
+ 
+@@ -496,6 +455,7 @@ class IncomeStatement
+ 
+     def cache_freshness_key
+       @cache_freshness_key ||= [
++        "investment-v2", family.categories.maximum(:updated_at)&.to_f,
+         Date.current,
+         family.entries_cache_version,
+         family.tags_version,
+diff --git a/app/models/income_statement/scoped_transactions_query.rb b/app/models/income_statement/scoped_transactions_query.rb
+index ff26113..1748d0d 100644
+--- a/app/models/income_statement/scoped_transactions_query.rb
++++ b/app/models/income_statement/scoped_transactions_query.rb
+@@ -17,7 +17,19 @@ module IncomeStatement::ScopedTransactionsQuery
+     # of income and expense totals while still letting callers sum them.
+     def classification_sql(t)
+       contribution = @family.investment_contributions_as_spending? ? "expense" : "investment"
+-      "CASE WHEN #{t}.kind = 'investment_contribution' THEN '#{contribution}' WHEN #{t}.kind = 'loan_payment' THEN 'expense' WHEN ae.amount < 0 THEN 'income' ELSE 'expense' END"
++      extra = ""
++      if contribution == "investment"
++        @investment_ids ||= begin
++          root = @family.categories.find_by(parent_id: nil, name: "Investissements")
++          root ? [ root.id, *@family.categories.where(parent_id: root.id).pluck(:id) ] : []
++        end
++        if @investment_ids.any?
++          extra = ActiveRecord::Base.sanitize_sql_array([
++            "WHEN #{t}.kind IN ('standard', 'loan_payment') AND ae.amount > 0 AND #{t}.category_id IN (?) THEN 'investment'", @investment_ids
++          ])
++        end
++      end
++      "CASE WHEN #{t}.kind = 'investment_contribution' THEN '#{contribution}' #{extra} WHEN #{t}.kind = 'loan_payment' THEN 'expense' WHEN ae.amount < 0 THEN 'income' ELSE 'expense' END"
+     end
+ 
+     # Entry amount converted to the family currency (see ExchangeRate.rate_sql).
+diff --git a/app/views/pages/dashboard/_cashflow_sankey.html.erb b/app/views/pages/dashboard/_cashflow_sankey.html.erb
+index 876162e..291c4be 100644
+--- a/app/views/pages/dashboard/_cashflow_sankey.html.erb
++++ b/app/views/pages/dashboard/_cashflow_sankey.html.erb
+@@ -1,14 +1,29 @@
+ <%# locals: (sankey_data:, period:) %>
+ <div id="cashflow-sankey-chart">
+   <% if sankey_data[:links].present? %>
++    <% if (summary = sankey_data[:summary]) %>
++      <% saved = summary.income_money - summary.expense_money %>
++      <% rate = summary.income_money.amount.positive? ? number_to_percentage(saved.amount * 100 / summary.income_money.amount, precision: 1) : "—" %>
++      <dl class="grid grid-cols-2 lg:grid-cols-4 gap-4 py-4">
++        <% { "Épargne globale" => format_money(saved), "Taux d’épargne" => rate,
++             "Investissements" => format_money(summary.invested_money),
++             "Disponible après investissements" => format_money(saved - summary.invested_money) }.each do |label, amount| %>
++          <div>
++            <dt class="text-sm text-secondary"><%= label %></dt>
++            <dd class="text-lg font-medium text-primary privacy-sensitive"><%= amount %></dd>
++          </div>
++        <% end %>
++      </dl>
++      <p class="text-xs text-secondary">L’épargne globale correspond aux revenus moins les dépenses, intérêts et assurances compris. Le taux est calculé sur les revenus avant compensation par catégorie. Les investissements incluent le capital remboursé.</p>
++    <% end %>
+     <div class="w-full h-96">
+-      <%= render "pages/dashboard/cashflow_sankey_chart", sankey_data: sankey_data, period: period %>
++      <%= render "pages/dashboard/cashflow_sankey_chart", sankey_data: sankey_data.except(:summary), period: period %>
+     </div>
+     <%= render DS::Dialog.new(id: "cashflow-expanded-dialog", auto_open: false, width: "expanded", disable_frame: true, data: { action: "close->cashflow-expand#restore" }) do |dialog| %>
+       <% dialog.with_header(title: t("pages.dashboard.cashflow_sankey.title")) %>
+       <% dialog.with_body do %>
+         <div class="w-full h-[85dvh] max-h-[90dvh] overflow-y-auto overscroll-contain">
+-          <%= render "pages/dashboard/cashflow_sankey_chart", sankey_data: sankey_data, period: period %>
++          <%= render "pages/dashboard/cashflow_sankey_chart", sankey_data: sankey_data.except(:summary), period: period %>
+         </div>
+       <% end %>
+     <% end %>
