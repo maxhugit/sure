@@ -1,5 +1,5 @@
 diff --git a/app/controllers/loans_controller.rb b/app/controllers/loans_controller.rb
-index 517257d..7fd6e8e 100644
+index 517257d..88d3f9c 100644
 --- a/app/controllers/loans_controller.rb
 +++ b/app/controllers/loans_controller.rb
 @@ -2,7 +2,7 @@ class LoansController < ApplicationController
@@ -7,71 +7,10 @@ index 517257d..7fd6e8e 100644
  
    permitted_accountable_attributes(
 -    :id, :subtype, :rate_type, :interest_rate, :term_months, :initial_balance, :start_date,
-+    :id, :payment_interval_months, :subtype, :rate_type, :interest_rate, :term_months, :initial_balance, :start_date,
++    :id, :payment_interval_months, :level_final_installment, :subtype, :rate_type, :interest_rate, :term_months, :initial_balance, :start_date,
      :down_payment, :insurance_rate, :insurance_rate_type, :day_count_convention,
      :principal_only_transfers, :rate_schedule_snapshot,
      { rate_changes: [ :effective_date, :rate ] }
-diff --git a/app/models/loan.rb b/app/models/loan.rb
-index df79516..e70e06a 100644
---- a/app/models/loan.rb
-+++ b/app/models/loan.rb
-@@ -64,6 +64,7 @@ class Loan < ApplicationRecord
-   # Answering it properly means re-amortising today's balance at today's rate,
-   # which needs the projection this engine does not yet carry.
-   def monthly_payment
-+    return nil if quarterly?
-     return nil if term_months.nil? || interest_rate.nil? || rate_type.nil? || rate_type != FIXED_RATE_TYPE
-     # Non-positive, not just zero: `amortizable?` rejects both, so anything that
-     # slips past here would fall through to a nil schedule instead of a payment.
-@@ -415,7 +416,38 @@ class Loan < ApplicationRecord
-   # The columns AmortizationSchedule.for reads from the loan itself. Assigning
-   # any of them drops the memoised schedule, as reload does, so a read after the
-   # change answers with the new terms rather than the ones it was built from.
--  SCHEDULE_INPUTS = %i[interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention].freeze
-+  validates :payment_interval_months, inclusion: { in: [ 1, 3 ] }
-+  validate :whole_quarters
-+
-+  def quarterly?
-+    payment_interval_months == 3
-+  end
-+
-+  def installment_total(payment)
-+    payment.payment + (insurance&.premium_for(payment.number)&.amount || Money.new(0, account.currency))
-+  end
-+
-+  # Read the bank's original debit behind a confirmed split, only for accessible accounts.
-+  def settled_installments(user)
-+    return [] unless user && quarterly? && principal_only_transfers?
-+    ids = account.entries.transactions.select(:entryable_id)
-+    legs = Transfer.confirmed.where(inflow_transaction_id: ids).select(:outflow_transaction_id)
-+    scope = Entry.where(entryable_type: "Transaction", entryable_id: legs,
-+                        account_id: user.accessible_accounts.select(:id), currency: account.currency)
-+    scope.includes(:parent_entry).order(date: :desc).filter_map do |leg|
-+      debit = leg.parent_entry
-+      next unless debit && debit.account_id == leg.account_id && debit.amount >= leg.amount
-+      [ debit, leg ]
-+    end
-+  end
-+
-+  private def whole_quarters
-+    if quarterly? && term_months && term_months % 3 != 0
-+      errors.add(:term_months, I18n.t("loans.period.invalid"))
-+    end
-+  end
-+
-+  SCHEDULE_INPUTS = %i[payment_interval_months interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention].freeze
- 
-   validates :day_count_convention, inclusion: { in: DAY_COUNT_CONVENTIONS }
- 
-@@ -568,7 +600,7 @@ class Loan < ApplicationRecord
-       # answer with the final, already-paid one as though it were current. The
-       # same holds once a schedule that rounding cleared early has run out,
-       # though the term has not.
--      elapsed = months_elapsed(as_of: as_of)
-+      elapsed = months_elapsed(as_of: as_of) / payment_interval_months
-       return nil if elapsed >= term_months || elapsed >= schedule.payments.size
- 
-       payment_number = elapsed + 1
 diff --git a/app/models/loan/amortization_math.rb b/app/models/loan/amortization_math.rb
 index acb6438..9c0451a 100644
 --- a/app/models/loan/amortization_math.rb
@@ -95,7 +34,7 @@ index acb6438..9c0451a 100644
          return rate * thirty_360_year_fraction(period_start, period_end)
        end
 diff --git a/app/models/loan/amortization_schedule.rb b/app/models/loan/amortization_schedule.rb
-index 3b55967..acd3a59 100644
+index 3b55967..a3a5734 100644
 --- a/app/models/loan/amortization_schedule.rb
 +++ b/app/models/loan/amortization_schedule.rb
 @@ -15,7 +15,7 @@
@@ -107,32 +46,37 @@ index 3b55967..acd3a59 100644
  
    class << self
      # Returns a schedule for the loan, or nil when the loan isn't amortizable
-@@ -27,6 +27,7 @@ class Loan::AmortizationSchedule
+@@ -27,6 +27,8 @@ class Loan::AmortizationSchedule
          principal: loan.original_balance.amount,
          annual_rate: loan.interest_rate,
          term_months: loan.term_months,
 +        period_months: loan.payment_interval_months,
++        level_final_installment: loan.level_quarterly_settlement?,
          start_date: loan.origination_date,
          currency: loan.account.currency,
          rate_resolver: (Loan::RateResolver.for(loan) if loan.variable_rate_type?),
-@@ -38,7 +39,7 @@ class Loan::AmortizationSchedule
+@@ -38,7 +40,7 @@ class Loan::AmortizationSchedule
    # `rate_resolver` is how a variable loan's recorded rate changes reach the
    # simulator. Omitted, the schedule runs at one rate for its whole life, which
    # is what a fixed loan does.
 -  def initialize(principal:, annual_rate:, term_months:, start_date:, currency:, rate_resolver: nil,
-+  def initialize(principal:, annual_rate:, term_months:, start_date:, currency:, rate_resolver: nil, period_months: 1,
++  def initialize(principal:, annual_rate:, term_months:, start_date:, currency:, rate_resolver: nil, period_months: 1, level_final_installment: false,
                   day_count_convention: Loan::Simulator::DEFAULT_DAY_COUNT_CONVENTION)
      @currency = currency
      # Rounded to the currency at the door. A balance carrying more fractional
-@@ -50,6 +51,7 @@ class Loan::AmortizationSchedule
+@@ -50,6 +52,11 @@ class Loan::AmortizationSchedule
      @principal = BigDecimal(principal.to_s).round(currency_precision)
      @annual_rate = BigDecimal(annual_rate.to_s)
      @term_months = term_months.to_i
++    unless [1, 3].include?(period_months) && (@term_months % period_months).zero?
++      raise ArgumentError, "term must contain whole repayment periods"
++    end
 +    @period_months = period_months
++    @level_final_installment = level_final_installment && rate_resolver.nil?
      @start_date = start_date
      @rate_resolver = rate_resolver
      @day_count_convention = day_count_convention
-@@ -128,11 +130,11 @@ class Loan::AmortizationSchedule
+@@ -128,11 +135,11 @@ class Loan::AmortizationSchedule
    end
  
    private
@@ -146,11 +90,12 @@ index 3b55967..acd3a59 100644
      end
  
      # The simulator refuses an empty schedule rather than inventing a
-@@ -143,6 +145,7 @@ class Loan::AmortizationSchedule
+@@ -143,6 +150,8 @@ class Loan::AmortizationSchedule
            starting_balance: principal,
            accrual_start_date: start_date,
            payment_schedule: payment_schedule,
 +          period_months: period_months,
++          level_final_installment: @level_final_installment,
            accrual_rate_for: @rate_resolver ? @rate_resolver.method(:accrual_rate_for) : ->(_date) { annual_rate },
            re_amortisation_events: @rate_resolver&.method(:re_amortisation_events),
            currency_precision: currency_precision,
@@ -168,7 +113,7 @@ index edb62c6..509f7b5 100644
        end
      end
 diff --git a/app/models/loan/payoff_projection.rb b/app/models/loan/payoff_projection.rb
-index 024265c..bdba40f 100644
+index 024265c..bf6364f 100644
 --- a/app/models/loan/payoff_projection.rb
 +++ b/app/models/loan/payoff_projection.rb
 @@ -102,7 +102,7 @@ class Loan
@@ -201,19 +146,21 @@ index 024265c..bdba40f 100644
          return extra unless (interval = EXTRA_INTERVAL_DAYS[extra_frequency])
  
          opens = index.zero? ? as_of : remaining_payment_dates[index - 1]
-@@ -237,6 +242,7 @@ class Loan
+@@ -237,6 +242,9 @@ class Loan
            starting_balance: current_balance.amount,
            accrual_start_date: current_period_start,
            payment_schedule: remaining_payment_dates,
 +          period_months: schedule.period_months,
++          level_final_installment: loan.level_quarterly_settlement? && extra.to_d.zero? &&
++            current_balance.amount == remaining_scheduled_payments.sum { |row| row.principal.amount },
            accrual_rate_for: rate_resolver.method(:accrual_rate_for),
            re_amortisation_events: rate_resolver.method(:re_amortisation_events),
            # The contract's own repayment, period by period. Not :reamortize:
 diff --git a/app/models/loan/principal_payments.rb b/app/models/loan/principal_payments.rb
-index 0d56349..124e262 100644
+index 0d56349..d13988b 100644
 --- a/app/models/loan/principal_payments.rb
 +++ b/app/models/loan/principal_payments.rb
-@@ -154,6 +154,7 @@ class Loan
+@@ -154,10 +154,19 @@ class Loan
            period_start: state.period_start,
            period_end: payment.date,
            day_count_convention: day_count_convention,
@@ -221,31 +168,47 @@ index 0d56349..124e262 100644
            full_period: scheduled_period_start?(state.period_start)
          )
  
+-        state.period_interest = (state.period_principal * factor).round(precision)
++        # Only a final period still on the contractual principal can inherit
++        # the lender's level-payment adjustment. Never adjust a stub or arrears.
++        state.period_interest = if payment == schedule.payments.last &&
++            scheduled_period_start?(state.period_start) && loan.level_quarterly_settlement? &&
++            state.period_principal == payment.principal.amount
++          payment.interest.amount
++        else
++          (state.period_principal * factor).round(precision)
++        end
+       end
+ 
+       def close_period(state, date)
 diff --git a/app/models/loan/simulator.rb b/app/models/loan/simulator.rb
-index d4fba5b..7254add 100644
+index d4fba5b..80f8449 100644
 --- a/app/models/loan/simulator.rb
 +++ b/app/models/loan/simulator.rb
-@@ -71,11 +71,13 @@ class Loan
+@@ -71,11 +71,16 @@ class Loan
        accrual_rate_for:,
        currency_precision:,
        re_amortisation_events: nil,
 +      period_months: 1,
++      level_final_installment: false,
        payment_strategy: :reamortize,
        payment_amount: nil,
        settle_at_schedule_end: true,
        day_count_convention: DEFAULT_DAY_COUNT_CONVENTION
      )
++      raise ArgumentError, "invalid repayment period" unless [1, 3].include?(period_months)
 +      @period_months = period_months
++      @level_final_installment = level_final_installment
        @starting_balance = BigDecimal(starting_balance.to_s)
        @accrual_start_date = accrual_start_date
        @payment_schedule = payment_schedule.to_a.freeze
-@@ -196,6 +198,15 @@ class Loan
+@@ -196,6 +201,15 @@ class Loan
          final = (@settle_at_schedule_end && index == @payment_schedule.length - 1) ||
            payment >= balance + interest
  
 +        # A level quarterly contract settles cents of accumulated rounding
 +        # through final interest. Never absorb arrears or a prepayment.
-+        if @period_months == 3 && index == @payment_schedule.length - 1 &&
++        if @level_final_installment && @period_months == 3 && index == @payment_schedule.length - 1 &&
 +            @day_count_convention.to_sym == :thirty_360 && payment >= balance &&
 +            (balance + interest - payment).abs < 100 * BigDecimal("0.1")**@currency_precision
 +          interest = payment - balance
@@ -255,7 +218,7 @@ index d4fba5b..7254add 100644
          step = AmortizationMath.step(
            balance: balance,
            payment: payment,
-@@ -253,12 +264,13 @@ class Loan
+@@ -253,12 +267,13 @@ class Loan
            annual_percentage: annual_percentage,
            period_start: period_start,
            period_end: period_end,
@@ -270,8 +233,73 @@ index d4fba5b..7254add 100644
        end
  
        def callable!(value, name)
+diff --git a/app/models/loan.rb b/app/models/loan.rb
+index df79516..d438056 100644
+--- a/app/models/loan.rb
++++ b/app/models/loan.rb
+@@ -64,6 +64,7 @@ class Loan < ApplicationRecord
+   # Answering it properly means re-amortising today's balance at today's rate,
+   # which needs the projection this engine does not yet carry.
+   def monthly_payment
++    return nil if quarterly?
+     return nil if term_months.nil? || interest_rate.nil? || rate_type.nil? || rate_type != FIXED_RATE_TYPE
+     # Non-positive, not just zero: `amortizable?` rejects both, so anything that
+     # slips past here would fall through to a nil schedule instead of a payment.
+@@ -415,7 +416,42 @@ class Loan < ApplicationRecord
+   # The columns AmortizationSchedule.for reads from the loan itself. Assigning
+   # any of them drops the memoised schedule, as reload does, so a read after the
+   # change answers with the new terms rather than the ones it was built from.
+-  SCHEDULE_INPUTS = %i[interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention].freeze
++  validates :payment_interval_months, inclusion: { in: [ 1, 3 ] }
++  validate :whole_quarters
++
++  def quarterly?
++    payment_interval_months == 3
++  end
++
++  def level_quarterly_settlement?
++    quarterly? && level_final_installment? && rate_type == FIXED_RATE_TYPE && day_count_convention.to_s == "thirty_360"
++  end
++
++  def installment_total(payment)
++    payment.payment + (insurance&.premium_for(payment.number)&.amount || Money.new(0, account.currency))
++  end
++
++  # Read the bank's original debit behind a confirmed split, only for accessible accounts.
++  def settled_installments(user)
++    return [] unless user && quarterly? && principal_only_transfers?
++    ids = account.entries.transactions.select(:entryable_id)
++    legs = Transfer.confirmed.where(inflow_transaction_id: ids).select(:outflow_transaction_id)
++    scope = Entry.where(entryable_type: "Transaction", entryable_id: legs,
++                        account_id: user.accessible_accounts.select(:id), currency: account.currency)
++    scope.includes(:parent_entry).order(date: :desc).filter_map do |leg|
++      debit = leg.parent_entry
++      next unless debit && debit.account_id == leg.account_id && debit.amount >= leg.amount
++      [ debit, leg ]
++    end
++  end
++
++  private def whole_quarters
++    if quarterly? && term_months && term_months % 3 != 0
++      errors.add(:term_months, I18n.t("loans.period.invalid"))
++    end
++  end
++
++  SCHEDULE_INPUTS = %i[level_final_installment payment_interval_months interest_rate term_months rate_type start_date variable_rate_schedule day_count_convention].freeze
+ 
+   validates :day_count_convention, inclusion: { in: DAY_COUNT_CONVENTIONS }
+ 
+@@ -568,7 +604,7 @@ class Loan < ApplicationRecord
+       # answer with the final, already-paid one as though it were current. The
+       # same holds once a schedule that rounding cleared early has run out,
+       # though the term has not.
+-      elapsed = months_elapsed(as_of: as_of)
++      elapsed = months_elapsed(as_of: as_of) / payment_interval_months
+       return nil if elapsed >= term_months || elapsed >= schedule.payments.size
+ 
+       payment_number = elapsed + 1
 diff --git a/app/views/loans/_form.html.erb b/app/views/loans/_form.html.erb
-index 1f0c36a..e0ec9dc 100644
+index 1f0c36a..d843ba9 100644
 --- a/app/views/loans/_form.html.erb
 +++ b/app/views/loans/_form.html.erb
 @@ -59,6 +59,9 @@
@@ -284,6 +312,16 @@ index 1f0c36a..e0ec9dc 100644
          <%= loan_form.number_field :term_months,
                                   label: t("loans.form.term_months"),
                                   placeholder: t("loans.form.term_months_placeholder"),
+@@ -75,6 +78,9 @@
+                            { label: t("loans.form.day_count_convention") } %>
+       </div>
+       <p class="text-xs text-secondary"><%= t("loans.form.day_count_convention_hint") %></p>
++      <%= loan_form.select :level_final_installment,
++            [[t("loans.period.standard_final"), false], [t("loans.period.level_final"), true]],
++            { label: t("loans.period.settlement"), hint: t("loans.period.settlement_hint") } %>
+ 
+       <div class="flex items-center gap-2">
+         <%# The premium many lenders quote beside the instalment. Charged
 diff --git a/app/views/loans/tabs/_overview.html.erb b/app/views/loans/tabs/_overview.html.erb
 index b2b2c6f..1f207e0 100644
 --- a/app/views/loans/tabs/_overview.html.erb
@@ -377,14 +415,18 @@ index 7811d2e..9867abd 100644
    <% end %>
  </div>
 diff --git a/config/locales/views/loans/en.yml b/config/locales/views/loans/en.yml
-index ecfaf6f..5dd12ef 100644
+index ecfaf6f..083f93d 100644
 --- a/config/locales/views/loans/en.yml
 +++ b/config/locales/views/loans/en.yml
-@@ -1,6 +1,20 @@
+@@ -1,6 +1,24 @@
  ---
  en:
    loans:
 +    period:
++      settlement: Final instalment
++      standard_final: Adjust the final payment
++      level_final: Keep the payment level
++      settlement_hint: Only for fixed-rate quarterly loans using 30/360. The second option allocates a rounding difference below 100 minor currency units to interest.
 +      frequency: Payment frequency
 +      monthly: Monthly
 +      quarterly: Quarterly
@@ -395,13 +437,13 @@ index ecfaf6f..5dd12ef 100644
 +      date: Date
 +      debit: Total debited
 +      principal: Principal repaid
-+      charges: Interest and insurance
++      charges: Other amounts debited
 +      total: Total including insurance
 +      description: Quarterly schedule starting on %{start_date}. Amounts include recorded insurance.
      edit:
        edit: Edit %{account}
        stale_rate_schedule: This form is out of date. Reload the loan and reapply your changes. Nothing has been saved.
-@@ -13,9 +27,8 @@ en:
+@@ -13,9 +31,8 @@ en:
        day_count_convention_actual_actual: Actual/actual
        day_count_convention_hint: How your lender measures each period against a year.
          Actual/365 charges by the length of the month and is standard for UK and
@@ -413,7 +455,7 @@ index ecfaf6f..5dd12ef 100644
        rate_type: Rate type
        term_months: Term (months)
        term_months_placeholder: '360'
-@@ -37,7 +50,7 @@ en:
+@@ -37,7 +54,7 @@ en:
        down_payment: Down payment
        insurance_rate: Insurance rate
        insurance_rate_placeholder: '0.36'
@@ -423,14 +465,18 @@ index ecfaf6f..5dd12ef 100644
        insurance_rate_type_decreasing_life: Decreasing
        insurance_rate_type_level_term: Level term
 diff --git a/config/locales/views/loans/fr.yml b/config/locales/views/loans/fr.yml
-index a16daf9..f05c8a2 100644
+index a16daf9..f866d96 100644
 --- a/config/locales/views/loans/fr.yml
 +++ b/config/locales/views/loans/fr.yml
-@@ -1,6 +1,20 @@
+@@ -1,6 +1,24 @@
  ---
  fr:
    loans:
 +    period:
++      settlement: Dernière échéance
++      standard_final: Ajuster le dernier versement
++      level_final: Conserver le versement constant
++      settlement_hint: Pour les prêts trimestriels à taux fixe en 30/360 uniquement. La seconde option reporte sur les intérêts un écart inférieur à 100 unités monétaires minimales.
 +      frequency: Périodicité
 +      monthly: Mensuelle
 +      quarterly: Trimestrielle
@@ -441,13 +487,13 @@ index a16daf9..f05c8a2 100644
 +      date: Date
 +      debit: Total prélevé
 +      principal: Capital remboursé
-+      charges: Intérêts et assurance
++      charges: Autres montants prélevés
 +      total: Total avec assurance
 +      description: Échéancier trimestriel à compter du %{start_date}. Les montants incluent l’assurance renseignée.
      edit:
        edit: Modifier %{account}
      form:
-@@ -14,7 +28,7 @@ fr:
+@@ -14,7 +32,7 @@ fr:
        rate_type_variable: Variable
        down_payment: Apport personnel
        insurance_rate: Taux d'assurance
@@ -456,7 +502,7 @@ index a16daf9..f05c8a2 100644
        insurance_rate_placeholder: '0,36'
        insurance_rate_type: Type d'assurance
        insurance_rate_type_decreasing_life: Dégressive
-@@ -28,8 +42,8 @@ fr:
+@@ -28,8 +46,8 @@ fr:
        day_count_convention: Base de calcul des intérêts
        day_count_convention_actual_365: Exact/365
        day_count_convention_actual_actual: Exact/exact

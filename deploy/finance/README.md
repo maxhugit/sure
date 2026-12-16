@@ -1,7 +1,9 @@
-# Épargne et investissements
+# Household reporting policy
 
-Appliquer ce correctif après celui de flows. Les familles qui ont la catégorie racine Investissements et séparent les investissements des dépenses bénéficient du calcul commun sur les débits standard et les remboursements de capital de cette catégorie et de ses enfants directs. Les contributions natives gardent leur fonctionnement. Les intérêts et assurances doivent rester classés à part. La catégorie système Contributions aux investissements ne suffit pas à identifier un placement.
+Install quarterly, flows, finance and peaks in that order using the matching updater. Include the versioned migrations and the locale file. Back up the database and run the new migrations on the assembled image before the first read-only candidate check. On a new deployment, use Rails db:prepare. Run regression.rb via bin/rails runner after migration.
 
-Les trois diagrammes réutilisent le total investi de Sure. L’épargne globale est égale aux revenus moins les dépenses. Le disponible retranche les investissements de cette épargne. Le taux utilise les recettes avant compensation par catégorie. Les totaux utilisent les conversions aux dates des opérations avant arrondi.
+An administrator can select one top-level category in Preferences. The default is empty. On an upgrade from name-based classification, explicitly select the previous category for each household that opted in. Selecting or clearing the root changes all periods without rewriting entries. Renaming a category retains its ID. Deleting the selected category clears the reference.
 
-Après mise à jour, comparer pour chaque période la somme des placements du graphique par compte et par catégorie au total investi, puis les dépenses cumulées quotidiennes aux dépenses de la période. Contrôler aussi les périodes sans investissements et le rendu du tableau de bord. Aucun historique personnel ne fait partie du correctif.
+When the household separates contributions from expenses, positive standard debits and principal payments in that category or its direct children join native investment contributions. Record interest and fees in separate expense categories. A whole unsplit debit cannot be automatically separated. Outside the selected group, the original loan-payment rule applies. Counting investing as spending overrides the category preference. Native transfer and exclusion rules still apply. The largest-expenses list also includes exceptional expenses by design.
+
+The same SQL policy serves totals, trends, budget details, breakdown, ranking and monthly export. The first trend bucket starts at the selected date. Portfolio performance and purchases remain separate measures.

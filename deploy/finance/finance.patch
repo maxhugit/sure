@@ -1,82 +1,264 @@
+diff --git a/app/controllers/budget_categories_controller.rb b/app/controllers/budget_categories_controller.rb
+index 9f598d3..d5e83e0 100644
+--- a/app/controllers/budget_categories_controller.rb
++++ b/app/controllers/budget_categories_controller.rb
+@@ -21,6 +21,7 @@ class BudgetCategoriesController < ApplicationController
+     # investment contributions (Family#analytics_excluded_kinds).
+     @recent_transactions = @budget.transactions
+                                   .where.not(transactions: { kind: Current.family.analytics_excluded_kinds })
++                                  .where("(#{Current.family.reporting_role_sql}) <> 'investment'")
+ 
+     if params[:id] == BudgetCategory.uncategorized.id
+       @budget_category = @budget.uncategorized_budget_category
 diff --git a/app/controllers/pages_controller.rb b/app/controllers/pages_controller.rb
-index 7fcc9b9..a8c8442 100644
+index 982bb35..efbf665 100644
 --- a/app/controllers/pages_controller.rb
 +++ b/app/controllers/pages_controller.rb
-@@ -322,6 +322,9 @@ class PagesController < ApplicationController
+@@ -315,13 +315,17 @@ class PagesController < ApplicationController
+     end
+ 
+     def cashflow_sankey_data
+-      build_cashflow_sankey_data(
++      graph = build_cashflow_sankey_data(
+         dashboard_net_totals,
+         dashboard_income_statement.income_totals(period: @period),
+         dashboard_income_statement.expense_totals(period: @period),
          Current.family.currency,
          invested_total: dashboard_income_statement.invested_total(period: @period)
        )
-+      if Current.family.categories.exists?(name: "Investissements", parent_id: nil) && !Current.family.investment_contributions_as_spending?
++      if Current.family.investment_root
 +        graph[:summary] = dashboard_income_statement.totals_for(@period)
 +      end
-       dashboard_income_statement.group_investment_flows(graph, @period)
++      dashboard_income_statement.group_investment_flows(graph, @period)
      end
  
+     # Preview-gated, and omitted from the section list entirely rather than
+diff --git a/app/controllers/reports_controller.rb b/app/controllers/reports_controller.rb
+index 03114aa..34d8b52 100644
+--- a/app/controllers/reports_controller.rb
++++ b/app/controllers/reports_controller.rb
+@@ -319,7 +319,7 @@ class ReportsController < ApplicationController
+     def report_family_settings_version
+       family = Current.family
+       Digest::SHA256.hexdigest([
+-        family.currency, family.investment_contributions_as_spending, family.month_start_day, family.date_format,
++        "roles-v3", family.currency, family.investment_root_id, family.investment_contributions_as_spending, family.month_start_day, family.date_format,
+         family.household_budget_enabled, family.personal_budgets, family.moniker
+       ].join("|"))
+     end
+@@ -597,14 +597,14 @@ class ReportsController < ApplicationController
+ 
+       monthly_totals = if filter_tags.empty?
+         income_statement.monthly_income_expense_totals(
+-          period: Period.custom(start_date: current_month, end_date: @end_date)
++          period: Period.custom(start_date: @start_date, end_date: @end_date)
+         )
+       end
+ 
+       while current_month <= end_of_period
+         if filter_tags.any?
+           month_end = [ current_month.end_of_month, @end_date ].min
+-          period = Period.custom(start_date: current_month, end_date: month_end)
++          period = Period.custom(start_date: [current_month, @start_date].max, end_date: month_end)
+           totals = income_statement.totals_for(period, tag_ids: filter_tags.map(&:id))
+           income = totals.income_money.amount
+           expenses = totals.expense_money.amount
+@@ -653,14 +653,19 @@ class ReportsController < ApplicationController
+ 
+     # The period's reportable transactions with every Reports filter applied
+     # (finance account scoping, tax-advantaged exclusion, tags, ...).
++    def reporting_role_sql
++      @reporting_role_sql ||= Current.family.reporting_role_sql
++    end
++
+     def report_transactions_scope(excluded_kinds:)
+-      transactions = Transaction
+-        .joins(:entry)
++      transactions = Transaction.visible.excluding_pending.merge(Entry.excluding_scheduled)
+         .joins(entry: :account)
+         .where(accounts: { family_id: Current.family.id, status: [ "draft", "active" ] })
+         .merge(Account.included_in_reports)
+         .where(entries: { entryable_type: "Transaction", excluded: false, date: @period.date_range })
+         .where.not(kind: excluded_kinds)
++        .select("transactions.*, (#{reporting_role_sql}) AS reporting_role")
++        .where("(#{reporting_role_sql}) <> 'investment'")
+         .includes(entry: :account, category: :parent)
+       transactions = exclude_tax_advantaged_accounts(transactions)
+ 
+@@ -676,7 +681,7 @@ class ReportsController < ApplicationController
+       # Loan payments and investment contributions are expenses whatever their
+       # sign (some importers store them negative), as in the income statement.
+       expenses = report_transactions_scope(excluded_kinds: Current.family.analytics_excluded_kinds - [ "one_time" ])
+-        .where("entries.amount > 0 OR (entries.amount < 0 AND transactions.kind IN (?))", SIGN_AGNOSTIC_EXPENSE_KINDS)
++        .where("(#{reporting_role_sql}) = 'expense' AND entries.amount <> 0")
+       expense_amount_sql = Arel.sql(ActiveRecord::Base.sanitize_sql_array([
+         "CASE WHEN transactions.kind IN (?) THEN ABS(entries.amount) ELSE entries.amount END DESC", SIGN_AGNOSTIC_EXPENSE_KINDS
+       ]))
+@@ -761,11 +766,11 @@ class ReportsController < ApplicationController
+ 
+       # Helper to process an entry (transaction or trade)
+       convert = report_amount_converter(family_currency)
+-      process_entry = ->(category, entry, is_trade) do
++      process_entry = ->(category, entry, is_trade, role = nil) do
+         # No money moved (e.g. a 0.00 card authorisation): neither income nor expense
+         next if entry.amount.zero?
+ 
+-        type = entry.amount > 0 ? "expense" : "income"
++        type = role || (entry.amount > 0 ? "expense" : "income")
+         converted_amount = convert.call(entry)
+         next if converted_amount.nil?
+ 
+@@ -802,7 +807,7 @@ class ReportsController < ApplicationController
+ 
+       # Process transactions
+       transactions.each do |transaction|
+-        process_entry.call(transaction.category, transaction.entry, false)
++        process_entry.call(transaction.category, transaction.entry, false, transaction.reporting_role)
+       end
+ 
+       # Process trades
+@@ -1187,19 +1192,7 @@ class ReportsController < ApplicationController
+         current_month = current_month.next_month
+       end
+ 
+-      # Get all transactions in the period
+-      # Exclude transfers, one-time, and CC payments (matching income_statement logic)
+-      transactions = Transaction
+-        .joins(:entry)
+-        .joins(entry: :account)
+-        .where(accounts: { family_id: Current.family.id, status: [ "draft", "active" ] })
+-        .merge(Account.included_in_reports)
+-        .where(entries: { entryable_type: "Transaction", excluded: false, date: @period.date_range })
+-        .where.not(kind: Current.family.analytics_excluded_kinds)
+-        .includes(entry: :account, category: [])
+-      transactions = exclude_tax_advantaged_accounts(transactions)
+-
+-      transactions = apply_transaction_filters(transactions)
++      transactions = report_transactions_scope(excluded_kinds: Current.family.analytics_excluded_kinds)
+ 
+       # Group by category, type, and month
+       breakdown = {}
+@@ -1210,8 +1203,7 @@ class ReportsController < ApplicationController
+       transactions.each do |transaction|
+         entry = transaction.entry
+         next if entry.amount.zero? # neither income nor expense
+-        is_expense = entry.amount > 0
+-        type = is_expense ? "expense" : "income"
++        type = transaction.reporting_role
+         category_name = transaction.category&.name || "Uncategorized"
+         month_key = entry.date.beginning_of_month
+ 
+diff --git a/app/controllers/users_controller.rb b/app/controllers/users_controller.rb
+index 0039ee9..fa1d6ec 100644
+--- a/app/controllers/users_controller.rb
++++ b/app/controllers/users_controller.rb
+@@ -119,7 +119,7 @@ class UsersController < ApplicationController
+     def user_params
+       family_attrs = [ :name, :currency, :country, :date_format, :timezone, :locale, :month_start_day, :id ]
+       if Current.user.admin?
+-        family_attrs.push(:personal_budgets, :household_budget_enabled, :investment_contributions_as_spending, :manual_reconciliation) # Needed for updating existing family
++        family_attrs.push(:personal_budgets, :household_budget_enabled, :investment_contributions_as_spending, :investment_root_id, :manual_reconciliation) # Needed for updating existing family
+         family_attrs.push(:moniker, :default_account_sharing)
+         family_attrs << { enabled_currencies: [] }
+       end
+@@ -146,7 +146,7 @@ class UsersController < ApplicationController
+       enabled_currencies_changed = family_attrs.key?(:enabled_currencies)
+       personal_budgets_changed = family_attrs.key?(:personal_budgets)
+       household_budget_enabled_changed = family_attrs.key?(:household_budget_enabled)
+-      investment_contributions_as_spending_changed = family_attrs.key?(:investment_contributions_as_spending)
++      investment_contributions_as_spending_changed = family_attrs.key?(:investment_contributions_as_spending) || family_attrs.key?(:investment_root_id)
+       manual_reconciliation_changed = family_attrs.key?(:manual_reconciliation)
+ 
+       moniker_changed || sharing_changed || enabled_currencies_changed || personal_budgets_changed || household_budget_enabled_changed ||
+diff --git a/app/models/family.rb b/app/models/family.rb
+index 66c3740..94d5816 100644
+--- a/app/models/family.rb
++++ b/app/models/family.rb
+@@ -159,6 +159,37 @@ class Family < ApplicationRecord
+   validates :personal_budgets, inclusion: { in: [ true, false ] }
+   validates :household_budget_enabled, inclusion: { in: [ true, false ] }
+   validates :auto_generate_transaction_names, inclusion: { in: [ true, false ] }
++  validate :valid_investment_root, if: :will_save_change_to_investment_root_id?
++
++  def valid_investment_root
++    return if investment_root_id.blank?
++    errors.add(:investment_root_id, :invalid) unless categories.exists?(id: investment_root_id, parent_id: nil)
++  end
++
++  def investment_root
++    return if investment_contributions_as_spending? || investment_root_id.blank?
++    categories.find_by(id: investment_root_id, parent_id: nil)
++  end
++
++  # Internal SQL aliases from the statement and analytics query builders.
++  # Native contributions follow the family preference even without a root.
++  def reporting_role_sql(tx = "transactions", entry = "entries")
++    contribution = investment_contributions_as_spending? ? "expense" : "investment"
++    extra = nil
++    if (root = investment_root)
++      ids = [ root.id, *categories.where(parent_id: root.id).pluck(:id) ]
++      extra = ActiveRecord::Base.sanitize_sql_array([
++        "WHEN #{tx}.kind IN ('standard','loan_payment') AND #{entry}.amount > 0 AND #{tx}.category_id IN (?) THEN 'investment'", ids
++      ])
++    end
++    <<~SQL.squish
++      CASE WHEN #{tx}.kind = 'investment_contribution' THEN '#{contribution}'
++        #{extra}
++        WHEN #{tx}.kind = 'loan_payment' THEN 'expense'
++        WHEN #{entry}.amount < 0 THEN 'income' ELSE 'expense' END
++    SQL
++  end
++
+   validates :investment_contributions_as_spending, inclusion: { in: [ true, false ] }
+   validates :manual_reconciliation, inclusion: { in: [ true, false ] }
+   validates :categories_locked, inclusion: { in: [ true, false ] }
+diff --git a/app/models/income_statement/scoped_transactions_query.rb b/app/models/income_statement/scoped_transactions_query.rb
+index ff26113..cb15179 100644
+--- a/app/models/income_statement/scoped_transactions_query.rb
++++ b/app/models/income_statement/scoped_transactions_query.rb
+@@ -16,8 +16,7 @@ module IncomeStatement::ScopedTransactionsQuery
+     # contributions classified as 'investment' instead, which keeps them out
+     # of income and expense totals while still letting callers sum them.
+     def classification_sql(t)
+-      contribution = @family.investment_contributions_as_spending? ? "expense" : "investment"
+-      "CASE WHEN #{t}.kind = 'investment_contribution' THEN '#{contribution}' WHEN #{t}.kind = 'loan_payment' THEN 'expense' WHEN ae.amount < 0 THEN 'income' ELSE 'expense' END"
++      @family.reporting_role_sql(t, "ae")
+     end
+ 
+     # Entry amount converted to the family currency (see ExchangeRate.rate_sql).
+diff --git a/app/models/income_statement/spending_comparison.rb b/app/models/income_statement/spending_comparison.rb
+index b2a1a38..6304dec 100644
+--- a/app/models/income_statement/spending_comparison.rb
++++ b/app/models/income_statement/spending_comparison.rb
+@@ -50,6 +50,7 @@ class IncomeStatement::SpendingComparison
+          .where(account_id: income_statement.eligible_accounts.select(:id), entryable_type: "Transaction", excluded: false)
+          .merge(Transaction.excluding_pending)
+          .where.not(transactions: { kind: income_statement.family.analytics_excluded_kinds })
++         .where("(#{income_statement.family.reporting_role_sql}) <> 'investment'")
+          .minimum(:date)
+   end
+ 
 diff --git a/app/models/income_statement.rb b/app/models/income_statement.rb
-index aa3baae..32c29c1 100644
+index e54758d..167d8a1 100644
 --- a/app/models/income_statement.rb
 +++ b/app/models/income_statement.rb
-@@ -26,68 +26,27 @@ class IncomeStatement
-         node[:name] = "À vérifier · ancien classement"
-       end
-     end
--    roots = targets.select do |i|
--      n = nodes[i]
--      n[:id] == "invested_node" || (n[:id].start_with?("expense_") && [root.name, "Immobilier locatif LMNP"].include?(n[:name]))
--    end
--    return graph if roots.empty?
--
--    # Reuse the native category hub when the period already contains a child.
--    hub = roots.find { |i| nodes[i][:name] == root.name }
--    unless hub
--      hub = nodes.size
--      nodes << { id: "expense_#{root.id}", name: root.name, color: color, kind: "expense" }
--    end
--    # The combined node spans multiple filters. Keep filtering on the leaves.
--    nodes[hub].merge!(category_id: nil, filter_value: nil)
--    inbound = links.select { |line| source.call(line[:source]) && roots.include?(line[:target]) }
--    total = inbound.sum { |line| line[:value].to_d }
--    return graph if total.zero?
--    capacity = links.select { |line| source.call(line[:source]) && (nodes[line[:target]][:id].start_with?("expense_") || nodes[line[:target]][:id] == "invested_node") }.sum { |line| line[:value].to_d }
--    # Use the same denominator for all first-level outflows.
--    links.each do |line|
--      next unless source.call(line[:source])
--      target = nodes.fetch(line[:target])
--      next unless target[:id].start_with?("expense_")
--      target[:percentage] = percent.call(target[:value], capacity)
--      line[:percentage] = percent.call(line[:value], capacity)
--    end
--    nodes[hub].merge!(value: value.call(total), percentage: percent.call(total, capacity))
--    links.reject! { |line| inbound.include?(line) }
--    inbound.group_by { |line| line[:source] }.each do |idx, lines|
--      amount = lines.sum { |line| line[:value].to_d }
--      links << lines.first.merge(target: hub, value: value.call(amount), percentage: percent.call(amount, capacity), color: color)
--    end
--    hidden = []
--    (roots - [hub]).each do |i|
--      leaf = nodes[i]
--      if leaf[:id] == "invested_node"
--        ids = totals_for_period(period).select { |row| row.classification == "investment" && !row.total.zero? }.map(&:category_id).uniq
--        cat = family.categories.find_by(id: ids.first, parent_id: root.id) if ids.one?
--        leaf.merge!(id: "expense_contribution", kind: "expense", name: cat&.name || "Autres versements",
--                    category_id: cat&.id, filter_value: cat&.filter_value, color: color)
--      else
--        # The rental activity is one clickable leaf, with its underlying
--        # categories still intact on the transactions page.
--        hidden.concat(links.select { |line| line[:source] == i }.map { |line| line[:target] })
--      end
--      links << { source: hub, target: i, value: leaf[:value], color: leaf[:color] }
--    end
--    links.select { |line| line[:source] == hub }.each do |line|
--      line[:percentage] = nodes[line[:target]][:percentage] = percent.call(line[:value], total)
--    end
--    if hidden.any?
--      indices = (nodes.each_index.to_a - hidden).each_with_index.to_h
--      graph[:nodes] = nodes.values_at(*indices.keys)
--      graph[:links] = links.filter_map do |line|
--        next if hidden.include?(line[:target]) || hidden.include?(line[:source])
--        line.merge(source: indices.fetch(line[:source]), target: indices.fetch(line[:target]))
--      end
+@@ -7,6 +7,40 @@ class IncomeStatement
+ 
+   attr_reader :family, :user
+ 
++  # Preserve source categories, statement totals and transaction filters.
++  # Group only outgoing links. Rental income keeps its own incoming branch.
++  def group_investment_flows(graph, period)
++    root = family.investment_root
++    return graph unless root
++    nodes = graph.fetch(:nodes)
++    links = graph.fetch(:links)
++    legacy = graph.key?(:currency_symbol)
++    value = ->(v) { legacy ? v.to_f.round(2) : v.to_d.to_s("F") }
++    percent = ->(v, total) { value.call(total.zero? ? 0 : (v.to_d * 100 / total).round(1)) }
++    color = root.color
++    source = ->(i) { nodes[i][:id] == "cash_flow_node" || nodes[i][:kind] == "account" }
++    targets = links.select { |line| source.call(line[:source]) }.map { |line| line[:target] }.uniq
 +    hub = targets.find { |i| nodes[i][:id] == "invested_node" }
 +    return graph unless hub
 +
@@ -89,20 +271,19 @@ index aa3baae..32c29c1 100644
 +    links.each { |line| line[:color] = color if line[:target] == hub }
 +    amounts.sort_by { |id, v| [ -v, id.to_s ] }.each do |id, amount|
 +      cat = categories[id]
-+      label = cat == root ? "Versements directs" : cat&.name || "Autres versements"
++      label = cat == root ? I18n.t("reporting_policy.direct") : cat&.name || I18n.t("reporting_policy.other")
 +      share = percent.call(amount, total)
 +      links << { source: hub, target: nodes.size, value: value.call(amount), percentage: share, color: color }
 +      nodes << { id: "expense_invested_#{id}", kind: "expense", name: label, category_id: id,
 +                 filter_value: cat&.filter_value, value: value.call(amount), percentage: share, color: color }
-     end
-     graph
-   end
- 
--
++    end
++    graph
++  end
++
    # `accounts:` overrides the account scope entirely (e.g. a personal
    # budget's "owned accounts only" view) instead of inferring it from
    # `user.finance_accounts`. `user` is still kept for cache-key/estimate
-@@ -101,7 +60,7 @@ class IncomeStatement
+@@ -20,7 +54,7 @@ class IncomeStatement
    def totals(transactions_scope: nil, date_range:)
      # Default to excluding pending transactions from budget/analytics calculations
      # Pending transactions shouldn't affect budget totals until they post
@@ -111,41 +292,31 @@ index aa3baae..32c29c1 100644
  
      result = totals_query(transactions_scope: transactions_scope, date_range: date_range)
  
-@@ -496,6 +455,7 @@ class IncomeStatement
+@@ -415,6 +449,7 @@ class IncomeStatement
  
      def cache_freshness_key
        @cache_freshness_key ||= [
-+        "investment-v2", family.categories.maximum(:updated_at)&.to_f,
++        "reporting-role-v3", family.investment_root_id, family.categories.maximum(:updated_at)&.to_f,
          Date.current,
          family.entries_cache_version,
          family.tags_version,
-diff --git a/app/models/income_statement/scoped_transactions_query.rb b/app/models/income_statement/scoped_transactions_query.rb
-index ff26113..1748d0d 100644
---- a/app/models/income_statement/scoped_transactions_query.rb
-+++ b/app/models/income_statement/scoped_transactions_query.rb
-@@ -17,7 +17,19 @@ module IncomeStatement::ScopedTransactionsQuery
-     # of income and expense totals while still letting callers sum them.
-     def classification_sql(t)
-       contribution = @family.investment_contributions_as_spending? ? "expense" : "investment"
--      "CASE WHEN #{t}.kind = 'investment_contribution' THEN '#{contribution}' WHEN #{t}.kind = 'loan_payment' THEN 'expense' WHEN ae.amount < 0 THEN 'income' ELSE 'expense' END"
-+      extra = ""
-+      if contribution == "investment"
-+        @investment_ids ||= begin
-+          root = @family.categories.find_by(parent_id: nil, name: "Investissements")
-+          root ? [ root.id, *@family.categories.where(parent_id: root.id).pluck(:id) ] : []
-+        end
-+        if @investment_ids.any?
-+          extra = ActiveRecord::Base.sanitize_sql_array([
-+            "WHEN #{t}.kind IN ('standard', 'loan_payment') AND ae.amount > 0 AND #{t}.category_id IN (?) THEN 'investment'", @investment_ids
-+          ])
-+        end
-+      end
-+      "CASE WHEN #{t}.kind = 'investment_contribution' THEN '#{contribution}' #{extra} WHEN #{t}.kind = 'loan_payment' THEN 'expense' WHEN ae.amount < 0 THEN 'income' ELSE 'expense' END"
-     end
+diff --git a/app/models/recurring_occurrence.rb b/app/models/recurring_occurrence.rb
+index 45dfe80..6dd57b0 100644
+--- a/app/models/recurring_occurrence.rb
++++ b/app/models/recurring_occurrence.rb
+@@ -79,7 +79,9 @@ class RecurringOccurrence < ApplicationRecord
+     return {} if latest_splits.empty?
  
-     # Entry amount converted to the family currency (see ExchangeRate.rate_sql).
+     spent = Entry.where(parent_entry_id: latest_splits.map(&:second), excluded: false, entryable_type: "Transaction")
+-                 .where(entryable_id: Transaction.where.not(kind: family.analytics_excluded_kinds).select(:id))
++                 .joins("JOIN transactions ON transactions.id = entries.entryable_id")
++                 .where.not(transactions: { kind: family.analytics_excluded_kinds })
++                 .where("(#{family.reporting_role_sql}) <> 'investment'")
+                  .group(:parent_entry_id)
+                  .sum(:amount)
+ 
 diff --git a/app/views/pages/dashboard/_cashflow_sankey.html.erb b/app/views/pages/dashboard/_cashflow_sankey.html.erb
-index 876162e..291c4be 100644
+index 876162e..948901f 100644
 --- a/app/views/pages/dashboard/_cashflow_sankey.html.erb
 +++ b/app/views/pages/dashboard/_cashflow_sankey.html.erb
 @@ -1,14 +1,29 @@
@@ -156,16 +327,16 @@ index 876162e..291c4be 100644
 +      <% saved = summary.income_money - summary.expense_money %>
 +      <% rate = summary.income_money.amount.positive? ? number_to_percentage(saved.amount * 100 / summary.income_money.amount, precision: 1) : "—" %>
 +      <dl class="grid grid-cols-2 lg:grid-cols-4 gap-4 py-4">
-+        <% { "Épargne globale" => format_money(saved), "Taux d’épargne" => rate,
-+             "Investissements" => format_money(summary.invested_money),
-+             "Disponible après investissements" => format_money(saved - summary.invested_money) }.each do |label, amount| %>
++        <% { t("reporting_policy.savings") => format_money(saved), t("reporting_policy.rate") => rate,
++             t("reporting_policy.investments") => format_money(summary.invested_money),
++             t("reporting_policy.available") => format_money(saved - summary.invested_money) }.each do |label, amount| %>
 +          <div>
 +            <dt class="text-sm text-secondary"><%= label %></dt>
 +            <dd class="text-lg font-medium text-primary privacy-sensitive"><%= amount %></dd>
 +          </div>
 +        <% end %>
 +      </dl>
-+      <p class="text-xs text-secondary">L’épargne globale correspond aux revenus moins les dépenses, intérêts et assurances compris. Le taux est calculé sur les revenus avant compensation par catégorie. Les investissements incluent le capital remboursé.</p>
++      <p class="text-xs text-secondary"><%= t("reporting_policy.explanation") %></p>
 +    <% end %>
      <div class="w-full h-96">
 -      <%= render "pages/dashboard/cashflow_sankey_chart", sankey_data: sankey_data, period: period %>
@@ -180,3 +351,18 @@ index 876162e..291c4be 100644
          </div>
        <% end %>
      <% end %>
+diff --git a/app/views/settings/preferences/show.html.erb b/app/views/settings/preferences/show.html.erb
+index ceb13dd..91fac5d 100644
+--- a/app/views/settings/preferences/show.html.erb
++++ b/app/views/settings/preferences/show.html.erb
+@@ -83,6 +83,10 @@
+           <%= render DS::Alert.new(message: t(".month_start_day_warning"), variant: :warning) %>
+         <% end %>
+         <% if Current.user.admin? %>
++          <%= family_form.select :investment_root_id,
++                [[t("reporting_policy.disabled"), ""]] + Current.family.categories.where(parent_id: nil).order(:name).pluck(:name, :id),
++                { label: t("reporting_policy.root"), hint: t("reporting_policy.hint") },
++                { data: { auto_submit_form_target: "auto" } } %>
+           <div class="flex items-center justify-between gap-4">
+             <div class="space-y-1">
+               <p class="text-sm" id="investment_contributions_as_spending_label"><%= t(".investment_contributions_as_spending") %></p>
