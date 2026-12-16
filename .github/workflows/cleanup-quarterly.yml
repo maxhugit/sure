@@ -1,0 +1,19 @@
+name: Remove merged quarterly-loans branch
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/cleanup-quarterly.yml]
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          set -eu
+          tip=83d1130ab23a9b35c35e8a0c2c2afedb99707b74
+          git merge-base --is-ancestor "$tip" origin/main
+          git push --force-with-lease=refs/heads/codex/quarterly-loans:$tip origin :refs/heads/codex/quarterly-loans
