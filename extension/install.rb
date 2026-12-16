@@ -20,3 +20,5 @@ File.write(view, source)
   abort "Unexpected upstream file #{target}" if File.exist?(target)
   FileUtils.cp(File.join(__dir__, src), target)
 end
+
+require_relative "cashflow"

@@ -21,6 +21,13 @@ image=$(docker image inspect "$base:$version" -f '{{index .RepoDigests 0}}')
 [[ $image =~ ^ghcr.io/we-promise/sure@sha256:[0-9a-f]{64}$ ]]
 [[ $(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}') == "$commit" ]]
 docker build --no-cache --build-arg BASE="$image" -t sure-candidate .
+(
+  assets=$(mktemp -d)
+  cid=$(docker create sure-candidate)
+  trap 'docker rm -v "$cid" >/dev/null; find "$assets" -depth -delete' EXIT
+  docker cp "$cid:/rails/public/assets/." "$assets/"
+  node ci/cashflow_test.mjs "$assets"
+)
 bash ci/smoke.sh sure-candidate
 # Mirror the exact published source under a prefix to keep upstream workflows inert.
 git fetch --depth=1 https://github.com/we-promise/sure.git "refs/tags/$tag"
