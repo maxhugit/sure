@@ -1,0 +1,44 @@
+diff --git a/app/components/UI/account/chart.rb b/app/components/UI/account/chart.rb
+index 36e0ef1..56c5d1f 100644
+--- a/app/components/UI/account/chart.rb
++++ b/app/components/UI/account/chart.rb
+@@ -200,7 +200,14 @@ class UI::Account::Chart < ApplicationComponent
+ 
+   # Read by the trend, its comparison label and the chart mount; built once.
+   def series
+-    @series ||= account.balance_series(period: period, view: view)
++    @series ||= if account.accountable_type == "Depository" &&
++                   %w[balance cash_balance].include?(view.to_s) &&
++                   [ "1 week", "1 month" ].include?(period.interval)
++      daily = account.balance_series(period: period, view: view, interval: "1 day")
++      bank_chart_series(daily, period.interval)
++    else
++      account.balance_series(period: period, view: view)
++    end
+   end
+ 
+   # Current total unrealized gains, taken from the series so the main indicator
+@@ -279,6 +286,23 @@ class UI::Account::Chart < ApplicationComponent
+   end
+ 
+   private
++    # Keep the actual dates of highs and lows. On quiet accounts also keep
++    # both sides of each balance change, so a short spike stays narrow.
++    def bank_chart_series(daily, interval)
++      points = daily.values.chunk { |point|
++        interval == "1 month" ? point.date.beginning_of_month : point.date.beginning_of_week(:monday)
++      }.flat_map do |_, bucket|
++        edges = bucket.chunk { |point| point.value.amount }.flat_map { |_, run| [ run.first, run.last ].uniq }
++        next edges if edges.size <= 8
++
++        low, high = bucket.minmax_by { |point| point.value.amount }
++        [ bucket.first, low, high, bucket.last ].uniq.sort_by(&:date)
++      end
++
++      Series.new(start_date: daily.start_date, end_date: daily.end_date, interval: interval,
++        values: points, favorable_direction: daily.favorable_direction)
++    end
++
+     def chart_params
+       return { chart_view: view } if account.supports_trades?
+       return {} unless @extra_repayment&.applied?

@@ -157,6 +157,18 @@ def main():
         candidate='localhost/sure-paperless:candidate'
         run('docker','build','--network=none','--no-cache','--build-arg','BASE='+image,'-t',candidate,tmp)
         assert inspect(candidate)['Config']['Labels']['org.opencontainers.image.revision']==release['upstream']
+        from quarterly.build import build
+        build(candidate, 'localhost/sure-paperless:quarterly')
+        candidate='localhost/sure-paperless:quarterly'
+        from flows.build import build as build_flows
+        build_flows(candidate, 'localhost/sure-paperless:flows')
+        candidate='localhost/sure-paperless:flows'
+        from finance.build import build as build_finance
+        build_finance(candidate, 'localhost/sure-paperless:finance')
+        candidate='localhost/sure-paperless:finance'
+        from peaks.build import build as build_peaks
+        build_peaks(candidate, 'localhost/sure-paperless:peaks')
+        candidate='localhost/sure-paperless:peaks'
         run('python3',str(root/'candidate.py'),candidate)
         if '--check' not in sys.argv:
             deploy(candidate,release)

@@ -1,0 +1,30 @@
+diff --git a/app/models/income_statement/account_sankey.rb b/app/models/income_statement/account_sankey.rb
+index 266c768..101875a 100644
+--- a/app/models/income_statement/account_sankey.rb
++++ b/app/models/income_statement/account_sankey.rb
+@@ -32,8 +32,9 @@ class IncomeStatement::AccountSankey
+       add_transfers(funding, capacity)
+       add_subcategories(subcategory_flows)
+     end
+-    { basis: "net_by_account", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
++    graph = { basis: "net_by_account", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
+       net_savings: decimal(income - spending), nodes: @nodes.map { |node| serialize(node) }, links: @links }
++    @statement.group_investment_flows(graph, @period)
+   end
+ 
+   private
+diff --git a/app/models/income_statement/sankey.rb b/app/models/income_statement/sankey.rb
+index 1f63f89..aa3b23c 100644
+--- a/app/models/income_statement/sankey.rb
++++ b/app/models/income_statement/sankey.rb
+@@ -35,8 +35,9 @@ class IncomeStatement::Sankey
+         add_link(source, target, net.abs, percentage(net.abs, capacity))
+       end
+     end
+-    { basis: "net_by_category", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
++    graph = { basis: "net_by_category", income: decimal(income), spending: decimal(spending), invested: decimal(invested),
+       net_savings: decimal(income - spending), nodes: @nodes, links: @links }
++    @statement.group_investment_flows(graph, @period)
+   end
+ 
+   private

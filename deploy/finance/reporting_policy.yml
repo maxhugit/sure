@@ -1,0 +1,24 @@
+fr:
+  reporting_policy:
+    root: Catégorie des investissements
+    disabled: Aucune catégorie supplémentaire
+    hint: Lorsque les versements sont séparés des dépenses, les débits ordinaires et le capital remboursé de cette catégorie et de ses sous-catégories directes sont comptés en investissements sur tout l’historique. Classez les intérêts et les assurances à part.
+    direct: Versements directs
+    other: Autres versements
+    savings: Épargne globale
+    rate: Taux d’épargne
+    investments: Investissements
+    available: Disponible après investissements
+    explanation: L’épargne correspond aux revenus moins les dépenses, avant déduction des investissements. Le taux utilise les revenus avant compensation par catégorie.
+en:
+  reporting_policy:
+    root: Investment category
+    disabled: No additional category
+    hint: When contributions are separate from spending, ordinary debits and principal repayments in this category and its direct children count as investments for all periods. Categorize interest and insurance separately.
+    direct: Direct contributions
+    other: Other contributions
+    savings: Total savings
+    rate: Savings rate
+    investments: Investments
+    available: Available after investments
+    explanation: Savings are income less expenses before deducting investments. The rate uses income before category netting.
