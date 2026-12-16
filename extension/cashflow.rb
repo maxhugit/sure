@@ -28,7 +28,6 @@ patch_asset(assets, manifest, "utils/sankey_subcategories.mjs") do |js|
 end
 
 patch_asset(assets, manifest, "controllers/sankey_chart_controller.js") do |js|
-  replace_once(js, '["chart", "zoomOutButton"]', '["chart", "zoomOutButton", "simpleButton"]')
   replace_once(js, 'this.connected = true;', <<~'JS')
     this.connected = true;
     this.modeListener = () => {
@@ -37,10 +36,28 @@ patch_asset(assets, manifest, "controllers/sankey_chart_controller.js") do |js|
       this.#draw();
     };
     this.widget = this.element.closest("#cashflow-sankey-chart") || this.element;
+    const section = this.widget.closest('[data-section-key="cashflow_sankey"]');
+    const template = section?.querySelector("[data-flow-mode]");
+    const dialog = this.element.closest("dialog");
+    this.modeButton = template;
+    if (dialog && template) {
+      // The modal traps focus, so give it a separate control beside Close.
+      const close = dialog.querySelector("header button");
+      this.modeButton = template.cloneNode(true);
+      this.modeButton.classList.add("ml-auto");
+      if (close) {
+        close.style.marginLeft = "0";
+        close.before(this.modeButton);
+      }
+    }
+    this.onModeClick = () => this.toggleSimple();
+    this.modeButton?.addEventListener("click", this.onModeClick);
     this.widget.addEventListener("cashflow:mode", this.modeListener);
   JS
   replace_once(js, "this.connected = false;", <<~'JS')
     this.connected = false;
+    this.modeButton?.removeEventListener("click", this.onModeClick);
+    if (this.modeButton?.closest("dialog")) this.modeButton.remove();
     this.widget.removeEventListener("cashflow:mode", this.modeListener);
   JS
   replace_once(js, "  zoomOut() {", <<~'JS')
@@ -55,12 +72,14 @@ patch_asset(assets, manifest, "controllers/sankey_chart_controller.js") do |js|
     }
 
     #syncMode(width) {
-      for (const button of this.simpleButtonTargets) {
-        button.hidden = !!this.zoomRootId || width < this.constructor.SUBCATEGORY_MIN_WIDTH;
-        button.setAttribute("aria-pressed", String(this.#simple(width)));
-        button.querySelector("span").textContent = this.#simple(width)
-          ? button.dataset.detailed : button.dataset.simple;
-      }
+      const button = this.modeButton;
+      if (!button) return;
+      button.hidden = !!this.zoomRootId || width < this.constructor.SUBCATEGORY_MIN_WIDTH;
+      const simple = this.#simple(width);
+      button.title = simple ? button.dataset.detailed : button.dataset.simple;
+      button.setAttribute("aria-label", button.title);
+      button.querySelector("[data-simplify]").hidden = simple;
+      button.querySelector("[data-detail]").hidden = !simple;
     }
 
     zoomOut() {
@@ -70,17 +89,25 @@ patch_asset(assets, manifest, "controllers/sankey_chart_controller.js") do |js|
   replace_once(js, 'return width < this.constructor.SUBCATEGORY_MIN_WIDTH'+"\n      ?", 'return this.#simple(width)'+"\n      ?")
 end
 File.write(manifest_path, JSON.generate(manifest))
-path = "app/views/pages/dashboard/_cashflow_sankey_chart.html.erb"
+path = "app/views/pages/dashboard.html.erb"
 view = File.read(path)
-replace_once(view, '<div class="flex justify-start px-4">', <<~'ERB')
-  <div class="flex items-center justify-start px-4 gap-2">
-    <% fr = I18n.locale.to_s.start_with?("fr") %>
-    <button type="button" class="text-xs font-medium text-secondary rounded-lg border border-primary px-3 py-1 hover:text-primary"
-      data-sankey-chart-target="simpleButton" data-action="click->sankey-chart#toggleSimple"
-      data-simple="<%= fr ? 'Vue simplifiée' : 'Simplify' %>"
-      data-detailed="<%= fr ? 'Vue détaillée' : 'Show details' %>"
-      aria-label="<%= fr ? 'Vue simplifiée' : 'Simplified view' %>" aria-pressed="false" hidden>
-      <span></span>
-    </button>
+anchor = '<% if section[:key] == "cashflow_sankey" && section[:locals][:sankey_data][:links].present? %>'
+replace_once(view, anchor, anchor + "\n" + <<~'ERB')
+  <% fr = I18n.locale.to_s.start_with?("fr") %>
+  <button type="button" data-flow-mode hidden
+    class="flex items-center justify-center w-6 h-6 rounded-md text-secondary hover:text-primary hover:bg-container-inset-hover transition-colors"
+    data-simple="<%= fr ? 'Vue simplifiée' : 'Simplify' %>"
+    data-detailed="<%= fr ? 'Vue détaillée' : 'Show details' %>">
+    <span data-simplify aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M4 5h16M4 12h16M4 19h16"/>
+      </svg>
+    </span>
+    <span data-detail aria-hidden="true" hidden>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 4h12M6 9v10h5M6 12h5M15 12h6M15 19h6"/>
+      </svg>
+    </span>
+  </button>
 ERB
 File.write(path, view)
